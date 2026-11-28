@@ -7,6 +7,10 @@
  * non-video paths keep the stock behavior; video paths attach the raw file
  * as a native video_url (base64 data URI) to the next model request.
  *
+ * Animated images (gif, avif) ride the same path: the whole file is sent as a
+ * single `video_url` part with its `image/*` mime, so the endpoint decodes every
+ * frame instead of the first frame only (pi's image path flattens them).
+ *
  * Video bytes never enter the session:
  *   1. read(video) stores {path, size, sha256} in the tool result `details`.
  *   2. The `context` event tags a clone of that tool result with a
@@ -35,13 +39,14 @@ const MIME_BY_EXT: Record<string, string> = {
 	".webm": "video/webm",
 	".mkv": "video/x-matroska",
 	".avi": "video/x-msvideo",
+	".gif": "image/gif",
+	".avif": "image/avif",
 };
 
 const isVideo = (p: string) => MIME_BY_EXT[extname(p).toLowerCase()] !== undefined;
 const mimeOf = (p: string) => MIME_BY_EXT[extname(p).toLowerCase()] ?? "video/mp4";
 const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 const MARKER_RE = /\[pi-video-ref:([a-f0-9]{64})\]/g;
-const VIDEO_MENTION_RE = /\.(?:mp4|m4v|mov|webm|mkv|avi)\b/i;
 
 function fmtSize(bytes: number): string {
 	if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
@@ -123,7 +128,7 @@ async function rewrite(payload: any, refs: Map<string, VideoRef>): Promise<any> 
 			seen.add(ref.sha256);
 			const bytes = await loadVideo(ref);
 			const mime = mimeOf(ref.path);
-			content.push({ type: "text", text: `Video read from ${ref.path} (${fmtSize(bytes.length)}, ${mime}).` });
+			content.push({ type: "text", text: `Media read from ${ref.path} (${fmtSize(bytes.length)}, ${mime}).` });
 			content.push({ type: "video_url", video_url: { url: `data:${mime};base64,${bytes.toString("base64")}` } });
 		}
 		if (content.length) messages.push({ role: "user", content });
@@ -142,10 +147,11 @@ export default function (pi: ExtensionAPI) {
 		...base,
 		description:
 			base.description +
-			" Also reads local video files (mp4, m4v, mov, webm, mkv, avi): the video is attached to the next model request as native video input. This is the only way to view video files.",
+			" Also reads local video files (mp4, m4v, mov, webm, mkv, avi) and animated images (gif, avif): the whole file is attached to the next model request as native video input, so animated gif/avif are seen frame by frame rather than as a single flattened frame. This is the only way to view video files. " +
+			"When the user's message mentions a video path, call read with that exact path before describing or analyzing it — even if the video looks similar to one already read.",
 		promptGuidelines: [
 			...(base.promptGuidelines ?? []),
-			"Use read on video files too (mp4, mov, webm, mkv, avi) — it attaches the video to the conversation; never extract frames with bash for that.",
+			"Use read on video files (mp4, mov, webm, mkv, avi) and animated images (gif, avif) too — it attaches them to the conversation as video input; never extract frames with bash for that.",
 			"Never describe or analyze a video you have not read. If the user sends a new video path, always read it first — even if it looks similar to a previously read video.",
 		],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -161,14 +167,14 @@ export default function (pi: ExtensionAPI) {
 			const st = await stat(abs);
 			if (!st.isFile()) throw new Error(`not a file: ${abs}`);
 			if (st.size > MAX_BYTES) {
-				throw new Error(`video too large: ${fmtSize(st.size)} (cap ${fmtSize(MAX_BYTES)}, raise with PI_OPENAI_VIDEO_MAX_MB)`);
+				throw new Error(`media too large: ${fmtSize(st.size)} (cap ${fmtSize(MAX_BYTES)}, raise with PI_OPENAI_VIDEO_MAX_MB)`);
 			}
 			const bytes = await readFile(abs, { signal });
 			const ref: VideoRef = { version: 1, path: abs, size: bytes.length, sha256: sha256(bytes) };
 			return {
 				content: [{
 					type: "text" as const,
-					text: `Read video ${abs} (${fmtSize(bytes.length)}, ${mimeOf(abs)}). Native video will be attached to the next model request.`,
+					text: `Read media ${abs} (${fmtSize(bytes.length)}, ${mimeOf(abs)}). Native frames will be attached to the next model request.`,
 				}],
 				details: { piVideo: ref },
 			};
@@ -202,21 +208,6 @@ export default function (pi: ExtensionAPI) {
 				}
 				return text.replace(MARKER_RE, "");
 			});
-		}
-	});
-
-	// Deterministic nudge: user mentions a video file -> instruct to read it
-	// before answering (without this the model sometimes describes a new
-	// video "from pattern" instead of reading it).
-	pi.on("input", (event) => {
-		if (typeof event.text === "string" && VIDEO_MENTION_RE.test(event.text)) {
-			return {
-				action: "transform",
-				text: event.text +
-					"\n\n[pi-video-fork] The user message references a video file. " +
-					"Call read with the exact path from the user's message before describing or analyzing it. " +
-					"Never describe a video you have not read.",
-			};
 		}
 	});
 

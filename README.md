@@ -27,7 +27,9 @@ Video bytes never enter the session:
 2. The `context` event tags a **clone** of that tool result with a temporary marker `[pi-video-ref:<key>]` — the session JSONL stays clean.
 3. `before_provider_request` appends a synthetic user message with the `video_url` data URI after each marker-bearing tool-result group, and strips the markers from the payload.
 
-The file is re-validated by SHA256 at send time; a changed or missing file yields an explicit "video omitted" note instead of stale bytes. A deterministic `input` hook also nudges the model to `read` a video before describing it when the user message mentions a video file.
+The file is re-validated by SHA256 at send time; a changed or missing file yields an explicit "video omitted" note instead of stale bytes.
+
+The "read the video before describing it" instruction lives in the `read` tool itself — its description and `promptGuidelines` — so nothing is injected into user messages.
 
 ## Configuration
 
@@ -35,10 +37,11 @@ The file is re-validated by SHA256 at send time; a changed or missing file yield
 |-----|---------|---------|
 | `PI_OPENAI_VIDEO_MAX_MB` | `64` | per-file size cap for video reads |
 
-Recognized extensions: mp4, m4v, mov, webm, mkv, avi (MIME guessed from extension, `video/mp4` fallback).
+Recognized extensions: mp4, m4v, mov, webm, mkv, avi, gif, avif (MIME guessed from extension, `video/mp4` fallback). Animated gif/avif are sent whole (as `image/gif` / `image/avif` in the `video_url` part), so the endpoint decodes every frame; pi's own image path would flatten them to the first frame.
 
 ## Limitations
 
+- Whether `image/gif` / `image/avif` inside a `video_url` part is accepted (and decoded frame by frame) depends entirely on the endpoint; unsupported containers come back as provider errors or are dropped.
 - Every video read in the current branch is re-attached (as a data URI) on each request until the branch changes — traffic grows with the videos.
 - Only OpenAI chat-completions payloads are rewritten (detected via `messages` + `role: "tool"`); other API families get the omission note instead.
 - Video decoding is done by the endpoint; unsupported codecs come back as provider errors.
